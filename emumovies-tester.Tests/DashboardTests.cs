@@ -19,6 +19,37 @@ public class DashboardTests
         return output.ToString();
     }
 
+    [Theory]
+    [InlineData(80, true)]
+    [InlineData(32, false)]
+    public void HeaderUsesSiteColorsAndFitsTheTerminal(int width, bool logo)
+    {
+        var output = new StringWriter();
+        var console = AnsiConsole.Create(new AnsiConsoleSettings
+        {
+            Out = new AnsiConsoleOutput(output), Ansi = AnsiSupport.Yes, ColorSystem = ColorSystemSupport.TrueColor
+        });
+        console.Profile.Width = width;
+        new Dashboard(console, false).Header();
+        var ansi = output.ToString();
+        Assert.Contains("38;2;248;152;56", ansi);
+        Assert.Contains("38;2;29;110;165", ansi);
+        var text = System.Text.RegularExpressions.Regex.Replace(ansi, @"\x1B\[[0-9;]*m", "");
+        Assert.Contains("EmuMovies", text);
+        Assert.Contains("API tester", text);
+        Assert.Equal(logo, text.Contains('\u2588'));
+        Assert.All(text.Split('\n'), line => Assert.True(line.TrimEnd().Length <= width));
+    }
+
+    [Fact]
+    public void MonochromeHeaderUsesTextInsteadOfMergingTheLogoColors()
+    {
+        var text = Render(ui => ui.Header());
+        Assert.Contains("EmuMovies", text);
+        Assert.DoesNotContain("\u2588", text, StringComparison.Ordinal);
+        Assert.Empty(Render(ui => ui.Header(), plain: true));
+    }
+
     private static PlannedFile Ready(string name) => new("Logos", new(name, "Sonic.png", 1536, 97, "fuzzy", "private-url"), "out", "ready");
 
     [Theory]

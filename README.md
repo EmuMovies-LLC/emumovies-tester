@@ -2,6 +2,10 @@
 
 A Windows console client for inspecting the EmuMovies API and exercising a full sync. Run `dotnet run --project emumovies-tester.csproj` with .NET 8 installed, or launch the published executable. The default endpoint is `https://localhost:7227`. Local HTTP is intended only for loopback tests with fake credentials. Production is an explicit choice: `https://emapi.emumovies.com/`.
 
+![EmuMovies tester showing exact, fuzzy, normalized and missing matches during a Sega Genesis sync](screenshot.png)
+
+*Captured from the Windows CLI using a local test server and sample data.*
+
 ## Sign in
 
 Enter an access token obtained directly from EmuMovies at the hidden prompt, or supply `EMUMOVIES_TOKEN` through the process environment. Do not pass credentials on the command line. If your existing registered client supports direct password sign-in, set `EMUMOVIES_CLIENT_ID` and, only when required, inject `EMUMOVIES_CLIENT_SECRET` privately. Interactive sign-in then offers a single direct request to EmuMovies.com. Never distribute a client secret with a desktop app. The media API receives only an access token to start a short-lived session; subsequent requests use `Authorization: Session ...`.

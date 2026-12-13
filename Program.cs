@@ -17,6 +17,7 @@ public class Program
         {
             var interactive = args.All(a => a is "--all" or "--verbose" or "--plain" or "--dashboard");
             var plain = args.Contains("--plain") || Console.IsOutputRedirected && !args.Contains("--dashboard");
+            if (!plain && !Console.IsOutputRedirected) Console.OutputEncoding = new System.Text.UTF8Encoding(false);
             var ui = new Dashboard(AnsiConsole.Console, plain, args.Contains("--all"));
             ui.Header();
             var address = Option("--api") ?? (interactive ? AnsiConsole.Ask("API origin:", "https://localhost:7227") : "https://localhost:7227");
@@ -42,8 +43,8 @@ public class Program
             ui.Member(session);
             var systems = await client.Systems(ct);
             var types = await client.Types(ct);
-            var mode = interactive ? AnsiConsole.Prompt(new SelectionPrompt<string>().Title("\n[bold cyan]Choose an operation[/]")
-                .HighlightStyle(new Style(Color.Cyan1)).UseConverter(mode => mode switch
+            var mode = interactive ? AnsiConsole.Prompt(new SelectionPrompt<string>().Title($"\n[bold {Dashboard.Accent}]Choose an operation[/]")
+                .HighlightStyle(Dashboard.Highlight).UseConverter(mode => mode switch
                 {
                     "preview" => "Preview    Review matches without downloading",
                     "sync" => "Sync       Download or resume media",
@@ -60,7 +61,7 @@ public class Program
                 return 0;
             }
             var system = interactive ? AnsiConsole.Prompt(new SelectionPrompt<SystemInfo>()
-                .Title("[bold cyan]Select a system[/]").EnableSearch().SearchPlaceholderText("Type to filter")
+                .HighlightStyle(Dashboard.Highlight).Title($"[bold {Dashboard.Accent}]Select a system[/]").EnableSearch().SearchPlaceholderText("Type to filter")
                 .PageSize(10).UseConverter(s => Dashboard.Safe(s.Name)).AddChoices(systems)) : systems.SingleOrDefault(s => s.Id.ToString() == Option("--system") || s.Name == Option("--system"));
             if (system == null) throw new ArgumentException("Select a system from catalog");
             ui.Section($"{system.Name}  /  {mode}");
@@ -70,7 +71,7 @@ public class Program
                 foreach (var row in await client.Match(system.Id, [input], ct)) ui.Match(row);
                 return 0;
             }
-            var chosen = interactive ? AnsiConsole.Prompt(new MultiSelectionPrompt<string>().Title("[bold cyan]Media types[/]").UseConverter(Dashboard.Safe).AddChoices(types.Select(t => t.Name))) :
+            var chosen = interactive ? AnsiConsole.Prompt(new MultiSelectionPrompt<string>().HighlightStyle(Dashboard.Highlight).Title($"[bold {Dashboard.Accent}]Media types[/]").UseConverter(Dashboard.Safe).AddChoices(types.Select(t => t.Name))) :
                 (Option("--types") ?? throw new ArgumentException("Specify --types")).Split(';', StringSplitOptions.TrimEntries).ToList();
             if (mode == "browse")
             {

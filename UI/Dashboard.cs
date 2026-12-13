@@ -7,10 +7,12 @@ namespace EmuMoviesTester.UI;
 public sealed class Dashboard(IAnsiConsole console, bool plain, bool showAll = false)
 {
     public static string Safe(string value) => Markup.Escape(string.Concat(value.Select(c => char.IsControl(c) ? ' ' : c)));
-    private const string Accent = "#58d9ea";
+    internal const string Accent = "#F89838";
+    private const string Blue = "#1D6EA5";
+    internal static readonly Style Highlight = Style.Parse($"bold {Accent}");
     private const string Good = "#5ee5aa";
-    private const string Warn = "#ffca80";
-    private const string Muted = "#94a3b8";
+    private const string Warn = Accent;
+    private const string Muted = "#BCBCBC";
     private const string Bad = "#ff808a";
     private bool Compact => console.Profile.Width < 88;
 
@@ -18,14 +20,36 @@ public sealed class Dashboard(IAnsiConsole console, bool plain, bool showAll = f
     {
         if (plain) return;
         console.WriteLine();
-        console.MarkupLine($"[bold {Accent}]  ▶  EmuMovies[/]  [{Muted}]/  API tester[/]");
+        const string wordmark = $"[bold {Accent}]Emu[/][bold {Blue}]Movies[/]";
+        if (console.Profile.Width < 40 || !console.Profile.Capabilities.Unicode ||
+            console.Profile.Capabilities.ColorSystem == ColorSystem.NoColors)
+        {
+            console.MarkupLine($"  {wordmark}  [{Muted}]/ API tester[/]");
+            console.WriteLine();
+            return;
+        }
+
+        // EmuMovies homepage mark, reduced to 18 x 18 pixels (two vertical pixels per cell).
+        console.MarkupLine($"   [{Accent}]▄██████[/]");
+        console.MarkupLine($"  [{Accent}]████████[/][{Blue}]▄███▄[/]");
+        console.MarkupLine($"  [{Accent}]████▄▄▄[/][{Blue}]███████[/]");
+        console.MarkupLine($"  [{Accent}]███████[/][{Blue}]██▀▄█████[/][{Blue}]▄[/]     {wordmark}");
+        console.MarkupLine($"  [{Accent}]████▄▄▄[/][{Blue} on {Accent}]▀[/][{Blue}]▄████▀████[/]    [{Blue}]━━━━━━━━━━[/]");
+        console.MarkupLine($"  [{Accent}]▀███████[/][{Blue}]███▀▄████[/][{Blue}]▀[/]    [{Muted}]API tester[/]");
+        console.MarkupLine($"     [{Accent}]▀▀▀[/][{Accent} on {Blue}]▀[/][{Blue}]██▀▄████[/][{Blue}]▀[/]");
+        console.MarkupLine($"         [{Blue}]▀▄████▀[/]");
+        console.MarkupLine($"           [{Blue}]▀█▀[/]");
         console.WriteLine();
     }
 
     public void Connect(Uri origin)
     {
         if (plain) console.Profile.Out.Writer.WriteLine($"API: {origin}");
-        else console.MarkupLine($"  [bold {(origin.IsLoopback ? Accent : Warn)}]{(origin.IsLoopback ? "LOCAL" : "LIVE")}[/]   {Safe(origin.ToString())}");
+        else
+        {
+            var badge = origin.IsLoopback ? $"[bold white on {Blue}] LOCAL [/]" : $"[bold black on {Accent}] LIVE [/]";
+            console.MarkupLine($"  {badge}  {Safe(origin.ToString())}");
+        }
     }
 
     public void Member(SessionInfo session)
@@ -38,7 +62,7 @@ public sealed class Dashboard(IAnsiConsole console, bool plain, bool showAll = f
     {
         if (plain) return;
         console.WriteLine();
-        console.Write(new Rule($"[bold {Accent}]{Safe(title)}[/]").LeftJustified().RuleStyle(Muted));
+        console.Write(new Rule($"[bold {Accent}]{Safe(title)}[/]").LeftJustified().RuleStyle(Blue));
     }
 
     public void Line(string text, string detail = "")
@@ -76,7 +100,7 @@ public sealed class Dashboard(IAnsiConsole console, bool plain, bool showAll = f
         console.MarkupLine($"  [bold]{plan.Count} entries[/]   [{Good}]{ready.Count} ready[/]   [{Muted}]{Size(ready.Sum(p => p.Row.Size ?? 0))} planned[/]");
         console.MarkupLine("  " + string.Join("   ", plan.Where(p => p.Status != "ready").GroupBy(p => p.Status)
             .Select(g => $"[{Tone(g.Key)}]{g.Count()} {Label(g.Key)}[/]")));
-        var table = new Table().Border(TableBorder.Simple).BorderColor(Color.Grey).Expand();
+        var table = new Table().Border(TableBorder.Simple).BorderColor(Style.Parse(Blue).Foreground).Expand();
         table.AddColumn("Status").AddColumn("ROM / Media");
         if (!Compact) table.AddColumn("Type");
         table.AddColumn(new TableColumn("Match").RightAligned());
