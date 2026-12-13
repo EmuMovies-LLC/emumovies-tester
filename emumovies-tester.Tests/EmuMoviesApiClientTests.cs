@@ -1,304 +1,83 @@
 using System.Net;
-using System.Text;
-using System.Text.Json;
+using System.Net.Http.Json;
 using EmuMoviesTester.Services;
 using Xunit;
 
 namespace EmuMoviesTester.Tests;
 
-/// <summary>
-/// A delegating handler that uses a provided Func to handle requests.
-/// </summary>
-public class FakeHttpMessageHandler : HttpMessageHandler
+internal sealed class Handler(Func<HttpRequestMessage, HttpResponseMessage> reply) : HttpMessageHandler
 {
-    private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _handler;
-
-    public FakeHttpMessageHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler)
-    {
-        _handler = handler;
-    }
-
-    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-        => _handler(request, cancellationToken);
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => Task.FromResult(reply(request));
 }
 
-public class EmuMoviesApiClientTests : IDisposable
+public class EmuMoviesApiClientTests
 {
-    private readonly string _tempDir;
-
-    public EmuMoviesApiClientTests()
-    {
-        _tempDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
-        Directory.CreateDirectory(_tempDir);
-        Directory.SetCurrentDirectory(_tempDir);
-    }
-
-    public void Dispose()
-    {
-        try { Directory.Delete(_tempDir, true); } catch { }
-    }
-
-    private static HttpClient MakeApiClient(HttpMessageHandler handler)
-    {
-        var client = new HttpClient(handler)
-        {
-            BaseAddress = new Uri("https://emapi.emumovies.com/"),
-            Timeout = TimeSpan.FromSeconds(10)
-        };
-        return client;
-    }
+    internal static HttpResponseMessage Json(object body) => new() { Content = JsonContent.Create(body) };
+    internal static HttpResponseMessage Session() => Json(new { sessionToken = "media-secret", userId = 123, premium = true, expiresAt = DateTimeOffset.UtcNow.AddMinutes(5) });
+    internal static HttpClient Api(Func<HttpRequestMessage, HttpResponseMessage> handler) =>
+        new(new Handler(handler)) { BaseAddress = new Uri("https://localhost:7227/") };
 
     [Fact]
-    public void Constructor_SetsXApiKeyHeader()
+    public async Task DirectLoginNeverPersistsSecretsOrSendsPasswordToMediaApi()
     {
-        var apiHandler = new FakeHttpMessageHandler((req, ct) =>
-            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("[]") }));
-        var authHandler = new FakeHttpMessageHandler((req, ct) =>
-            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)));
-
-        var authClient = new HttpClient(authHandler);
-        var apiClient = MakeApiClient(apiHandler);
-
-        using var sut = new EmuMoviesApiClient(authClient, apiClient);
-
-        Assert.True(apiClient.DefaultRequestHeaders.Contains("X-API-Key"));
-        var value = apiClient.DefaultRequestHeaders.GetValues("X-API-Key").First();
-        Assert.Equal("45a36b69f17cfd831c085dd7fcc39caf4c38b58b007e0acacb50c34e00e400eb", value);
-    }
-
-    [Fact]
-    public async Task AuthenticateAsync_SendsCorrectFormData()
-    {
-        IEnumerable<KeyValuePair<string, string>>? capturedForm = null;
-
-        var authHandler = new FakeHttpMessageHandler(async (req, ct) =>
+        var path = Path.GetFullPath("config.json");
+        var before = File.GetLastWriteTimeUtc(path);
+        using var oauth = Api(req =>
         {
-            var form = await req.Content!.ReadAsStringAsync(ct);
-            // parse the url-encoded form
-            capturedForm = form.Split('&')
-                .Select(p => p.Split('='))
-                .Where(p => p.Length == 2)
-                .Select(p => new KeyValuePair<string, string>(
-                    Uri.UnescapeDataString(p[0]),
-                    Uri.UnescapeDataString(p[1])));
-
-            var json = JsonSerializer.Serialize(new { access_token = "tok123", expires_in = 3600 });
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(json, Encoding.UTF8, "application/json")
-            };
+            Assert.Equal("https://emumovies.com/oauth/token/", req.RequestUri!.AbsoluteUri);
+            var form = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+            Assert.Contains("password=secret", form);
+            Assert.Contains("client_id=registered", form);
+            return Json(new { access_token = "provider-secret", expires_in = 600 });
         });
-
-        var apiHandler = new FakeHttpMessageHandler((req, ct) =>
-            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)));
-
-        using var sut = new EmuMoviesApiClient(new HttpClient(authHandler), MakeApiClient(apiHandler));
-        var result = await sut.AuthenticateAsync("testuser", "testpass");
-
-        Assert.True(result);
-        Assert.NotNull(capturedForm);
-        var dict = capturedForm!.ToDictionary(k => k.Key, v => v.Value);
-        Assert.Equal("password", dict["grant_type"]);
-        Assert.Equal("profile", dict["scope"]);
-        Assert.Equal("testuser", dict["username"]);
-        Assert.Equal("testpass", dict["password"]);
-        Assert.True(dict.ContainsKey("client_id"));
-        Assert.True(dict.ContainsKey("client_secret"));
-    }
-
-    [Fact]
-    public async Task AuthenticateAsync_SavesTokenToConfigJson()
-    {
-        var authHandler = new FakeHttpMessageHandler((req, ct) =>
+        using var api = Api(req =>
         {
-            var json = JsonSerializer.Serialize(new { access_token = "mytoken", expires_in = 7200 });
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            Assert.Null(req.Content);
+            Assert.False(req.Headers.Contains("X-API-Key"));
+            if (req.RequestUri!.AbsolutePath == "/api/auth/session")
             {
-                Content = new StringContent(json, Encoding.UTF8, "application/json")
-            });
-        });
-
-        using var sut = new EmuMoviesApiClient(new HttpClient(authHandler), MakeApiClient(new FakeHttpMessageHandler((r, c) =>
-            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)))));
-
-        await sut.AuthenticateAsync("u", "p");
-
-        Assert.True(File.Exists("config.json"));
-        var content = await File.ReadAllTextAsync("config.json");
-        Assert.Contains("mytoken", content);
-    }
-
-    [Fact]
-    public async Task AuthenticateAsync_SetsEmuMoviesTokenHeader()
-    {
-        HttpRequestMessage? capturedApiReq = null;
-
-        var authHandler = new FakeHttpMessageHandler((req, ct) =>
-        {
-            var json = JsonSerializer.Serialize(new { access_token = "bearer-tok", expires_in = 3600 });
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(json, Encoding.UTF8, "application/json")
-            });
-        });
-
-        var apiHandler = new FakeHttpMessageHandler((req, ct) =>
-        {
-            capturedApiReq = req;
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent("[]")
-            });
-        });
-
-        var apiClient = MakeApiClient(apiHandler);
-        using var sut = new EmuMoviesApiClient(new HttpClient(authHandler), apiClient);
-        await sut.AuthenticateAsync("u", "p");
-
-        Assert.True(apiClient.DefaultRequestHeaders.Contains("X-EmuMovies-Token"));
-        Assert.Equal("bearer-tok", apiClient.DefaultRequestHeaders.GetValues("X-EmuMovies-Token").First());
-    }
-
-    [Fact]
-    public async Task AuthenticateAsync_ReturnsFalse_OnNonSuccess()
-    {
-        var authHandler = new FakeHttpMessageHandler((req, ct) =>
-            Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized)
-            {
-                Content = new StringContent("invalid")
-            }));
-
-        using var sut = new EmuMoviesApiClient(new HttpClient(authHandler), MakeApiClient(new FakeHttpMessageHandler((r, c) =>
-            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)))));
-
-        var result = await sut.AuthenticateAsync("u", "p");
-        Assert.False(result);
-    }
-
-    [Fact]
-    public void TryLoadCachedToken_ReturnsFalse_WhenNoFile()
-    {
-        using var sut = new EmuMoviesApiClient(new HttpClient(), MakeApiClient(new FakeHttpMessageHandler((r, c) =>
-            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)))));
-
-        Assert.False(sut.TryLoadCachedToken());
-    }
-
-    [Fact]
-    public async Task TryLoadCachedToken_ReturnsFalse_WhenExpired()
-    {
-        var cache = new { AccessToken = "expiredtok", ExpiresAt = DateTime.UtcNow.AddMinutes(-10) };
-        await File.WriteAllTextAsync("config.json", JsonSerializer.Serialize(cache));
-
-        using var sut = new EmuMoviesApiClient(new HttpClient(), MakeApiClient(new FakeHttpMessageHandler((r, c) =>
-            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)))));
-
-        Assert.False(sut.TryLoadCachedToken());
-    }
-
-    [Fact]
-    public async Task TryLoadCachedToken_ReturnsTrue_WhenValid()
-    {
-        var cache = new { AccessToken = "validtok", ExpiresAt = DateTime.UtcNow.AddHours(2) };
-        await File.WriteAllTextAsync("config.json", JsonSerializer.Serialize(cache));
-
-        using var sut = new EmuMoviesApiClient(new HttpClient(), MakeApiClient(new FakeHttpMessageHandler((r, c) =>
-            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)))));
-
-        Assert.True(sut.TryLoadCachedToken());
-    }
-
-    [Fact]
-    public async Task GetSystemsAsync_RetryOnServerError_ThenSuccess()
-    {
-        int callCount = 0;
-        var apiHandler = new FakeHttpMessageHandler((req, ct) =>
-        {
-            callCount++;
-            if (callCount == 1)
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError));
-
-            var json = "[{\"Id\":\"b09b27d4-c443-45d6-6f37-08da70cd4f80\",\"Name\":\"NES\"}]";
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(json, Encoding.UTF8, "application/json")
-            });
-        });
-
-        using var sut = new EmuMoviesApiClient(new HttpClient(), MakeApiClient(apiHandler));
-        var systems = await sut.GetSystemsAsync();
-
-        Assert.Equal(2, callCount);
-        Assert.Single(systems);
-        Assert.Equal("NES", systems[0].Name);
-    }
-
-    [Fact]
-    public async Task GetSystemsAsync_ReturnsEmpty_AfterAllRetriesFail()
-    {
-        var apiHandler = new FakeHttpMessageHandler((req, ct) =>
-            Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError)));
-
-        using var sut = new EmuMoviesApiClient(new HttpClient(), MakeApiClient(apiHandler));
-        var systems = await sut.GetSystemsAsync();
-
-        Assert.Empty(systems);
-    }
-
-    [Fact]
-    public async Task GetMediaTypesAsync_ParsesNameAndDescription()
-    {
-        var json = "[{\"name\":\"Logos - Game\",\"description\":\"Logos - Game\"}]";
-        var apiHandler = new FakeHttpMessageHandler((req, ct) =>
-            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(json, Encoding.UTF8, "application/json")
-            }));
-
-        using var sut = new EmuMoviesApiClient(new HttpClient(), MakeApiClient(apiHandler));
-        var types = await sut.GetMediaTypesAsync();
-
-        Assert.Single(types);
-        Assert.Equal("Logos - Game", types[0].Name);
-        Assert.Equal("Logos - Game", types[0].Description);
-    }
-
-    [Fact]
-    public async Task DownloadFileAsync_Handles429RateLimit()
-    {
-        int callCount = 0;
-        var apiHandler = new FakeHttpMessageHandler((req, ct) =>
-        {
-            callCount++;
-            if (callCount == 1)
-            {
-                var r = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
-                r.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromMilliseconds(10));
-                return Task.FromResult(r);
+                Assert.Equal("Bearer provider-secret", req.Headers.Authorization!.ToString());
+                return Session();
             }
-            var content = new ByteArrayContent(new byte[] { 1, 2, 3 });
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
+            Assert.Equal("Session media-secret", req.Headers.Authorization!.ToString());
+            return Json(new[] { new { name = "Logos - Game" } });
         });
+        var log = new List<string>();
+        var sut = new EmuMoviesApiClient(api, log.Add);
+        var result = await sut.LoginAsync(oauth, "tester", "secret", "registered", null, default);
+        Assert.Equal("Logos - Game", (await sut.Types(default)).Single().Name);
+        Assert.DoesNotContain("secret", result + string.Join("", log));
+        Assert.Equal(before, File.GetLastWriteTimeUtc(path));
+    }
 
-        var authHandler = new FakeHttpMessageHandler((req, ct) =>
-        {
-            var json = JsonSerializer.Serialize(new { access_token = "tok", expires_in = 3600 });
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(json, Encoding.UTF8, "application/json")
-            });
-        });
+    [Theory]
+    [InlineData("http://emapi.emumovies.com")]
+    [InlineData("https://emapi.emumovies.com.evil.invalid")]
+    [InlineData("https://user@localhost")]
+    [InlineData("file:///C:/")]
+    public void RejectsUntrustedOrigin(string address) => Assert.Throws<ArgumentException>(() => EmuMoviesApiClient.Endpoint(address));
 
-        var apiClient = MakeApiClient(apiHandler);
-        using var sut = new EmuMoviesApiClient(new HttpClient(authHandler), apiClient);
-        await sut.AuthenticateAsync("u", "p");
+    [Theory]
+    [InlineData(401)]
+    [InlineData(429)]
+    [InlineData(503)]
+    public async Task NeverRetriesSessionFailure(int code)
+    {
+        var count = 0;
+        using var api = Api(_ => { count++; return new((HttpStatusCode)code); });
+        var ex = await Assert.ThrowsAsync<HttpRequestException>(() => new EmuMoviesApiClient(api).StartAsync("token", default));
+        Assert.Equal(code, (int)ex.StatusCode!);
+        Assert.Equal(1, count);
+    }
 
-        var outPath = Path.Combine(_tempDir, "test_output", "file.zip");
-        var systemId = Guid.NewGuid();
-        var (success, code) = await sut.DownloadFileAsync(systemId, "Logos", "file.zip", outPath);
-
-        Assert.True(success);
-        Assert.Equal(200, code);
-        Assert.Equal(2, callCount);
+    [Fact]
+    public async Task TemporaryGatewayFailureRetriesDataRequestWithoutExchangingTokenAgain()
+    {
+        int calls = 0;
+        using var api = Api(_ => ++calls switch { 1 => Session(), 2 => new(HttpStatusCode.BadGateway), _ => Json(Array.Empty<object>()) });
+        var client = new EmuMoviesApiClient(api);
+        await client.StartAsync("token", default);
+        Assert.Empty(await client.Systems(default));
+        Assert.Equal(3, calls);
     }
 }
