@@ -51,8 +51,4 @@ $api = 'https://localhost:7227'
 ```powershell
 dotnet test emumovies-tester.Tests -c Release
 dotnet publish emumovies-tester.csproj -c Release -r win-x64 --self-contained true
-# With the matching HyperAI-API checkout and .NET 10 SDK:
-& E:\dev\HyperAI-API\scripts\Test-EmuMoviesLocal.ps1 -TesterRoot $PWD.Path
 ```
-
-The last command runs this executable against an isolated API on a temporary loopback port with simulated account data, sample media and no live Invision requests. It checks browsing, matching, preview, sync, repeat sync and range resume.
