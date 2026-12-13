@@ -1,283 +1,143 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
-using System.Text.Json;
 using System.Text.Json.Serialization;
 using EmuMoviesTester.Models;
-using Spectre.Console;
 
 namespace EmuMoviesTester.Services;
 
-public interface IEmuMoviesApiClient : IDisposable
+public sealed record SessionInfo(string SessionToken, long UserId, bool Premium, DateTimeOffset ExpiresAt)
 {
-    Task<bool> AuthenticateAsync(string username, string password);
-    bool TryLoadCachedToken();
-    Task<List<SystemInfo>> GetSystemsAsync();
-    Task<List<MediaTypeInfo>> GetMediaTypesAsync();
-    Task<List<MediaFile>> GetMediaFilesAsync(Guid systemId, string mediaTypeName);
-    Task<(bool success, int statusCode)> DownloadFileAsync(Guid systemId, string mediaTypeName, string filename, string outputPath);
+    public override string ToString() => $"Member {UserId} | {(Premium ? "Premium" : "Basic")} | expires {ExpiresAt:u}";
 }
+public sealed record Entry(string Input, string? Filename, long? Size, int ConfidenceScore, string MatchType, string? DownloadUrl);
+public sealed record GameMatch(string FileName, string? MatchedGameName, int ConfidenceScore, string MatchType);
+public sealed record ListedFile(string Name, long Size);
+public sealed record Game(Guid Id, string Name);
 
-public class EmuMoviesApiClient : IEmuMoviesApiClient
+public sealed class EmuMoviesApiClient(HttpClient api, Action<string>? trace = null)
 {
-    private readonly HttpClient _authClient;
-    private readonly HttpClient _apiClient;
-    private readonly JsonSerializerOptions _jsonOptions;
     private string? _accessToken;
-    private const int MaxRetries = 3;
+    private SessionInfo? _session;
+    private DateTimeOffset? _oauthExpiry;
+    public static readonly Uri Production = new("https://emapi.emumovies.com/");
+    private sealed record OAuthReply([property: JsonPropertyName("access_token")] string AccessToken,
+        [property: JsonPropertyName("expires_in")] int ExpiresIn);
 
-    private const string AuthUrl = "https://emumovies.com/oauth/token/";
-    private const string ApiBase = "https://emapi.emumovies.com/";
-    private const string ClientId = "ff650dea5028d095b35d5ed6596b90b2";
-    private const string ClientSecret = "bab6c5d31ae2dad7cafb62c645fb024bb3cb951de9bf11f9";
-    private const string ApiKey = "45a36b69f17cfd831c085dd7fcc39caf4c38b58b007e0acacb50c34e00e400eb";
-
-    public EmuMoviesApiClient() : this(new HttpClient { Timeout = TimeSpan.FromSeconds(30) },
-        new HttpClient { BaseAddress = new Uri(ApiBase), Timeout = TimeSpan.FromSeconds(60) })
+    public static Uri Endpoint(string address)
     {
+        var uri = new Uri(address, UriKind.Absolute);
+        if ((!uri.IsLoopback && uri != Production) || uri.Scheme is not ("http" or "https") ||
+            uri.UserInfo != "" || uri.PathAndQuery != "/" || uri.Fragment != "")
+            throw new ArgumentException("Choose the production origin or a loopback address");
+        return uri;
     }
 
-    public EmuMoviesApiClient(HttpClient authClient, HttpClient apiClient)
+    public async Task<SessionInfo> LoginAsync(HttpClient identity, string username, string password,
+        string clientId, string? secret, CancellationToken ct)
     {
-        _authClient = authClient;
-        _apiClient = apiClient;
-
-        if (_apiClient.BaseAddress == null)
-            _apiClient.BaseAddress = new Uri(ApiBase);
-
-        _apiClient.DefaultRequestHeaders.Add("X-API-Key", ApiKey);
-
-        _jsonOptions = new JsonSerializerOptions
-        {
-            PropertyNameCaseInsensitive = true,
-            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
-        };
+        // Optional compatibility mode for an existing registered Invision password grant.
+        var fields = new Dictionary<string, string> { ["grant_type"] = "password", ["scope"] = "profile",
+            ["username"] = username, ["password"] = password, ["client_id"] = clientId };
+        if (!string.IsNullOrEmpty(secret)) fields["client_secret"] = secret;
+        using var form = new FormUrlEncodedContent(fields);
+        using var response = await identity.PostAsync("https://emumovies.com/oauth/token/", form, ct);
+        response.EnsureSuccessStatusCode();
+        var reply = await Read<OAuthReply>(response, ct);
+        if (reply.ExpiresIn <= 0) throw new InvalidDataException("Missing token lifetime");
+        _oauthExpiry = DateTimeOffset.UtcNow.AddSeconds(reply.ExpiresIn);
+        return await StartAsync(reply.AccessToken, ct);
     }
 
-    public async Task<bool> AuthenticateAsync(string username, string password)
+    public async Task<SessionInfo> StartAsync(string accessToken, CancellationToken ct)
     {
-        var formData = new FormUrlEncodedContent(new Dictionary<string, string>
+        if (string.IsNullOrWhiteSpace(accessToken)) throw new InvalidDataException("Missing access token");
+        _session = null;
+        using var request = new HttpRequestMessage(HttpMethod.Post, "api/auth/session");
+        request.Headers.Authorization = new("Bearer", accessToken);
+        using var response = await Send(request, ct);
+        response.EnsureSuccessStatusCode();
+        var session = await Read<SessionInfo>(response, ct);
+        if (session.UserId <= 0 || session.ExpiresAt <= DateTimeOffset.UtcNow || string.IsNullOrWhiteSpace(session.SessionToken))
+            throw new InvalidDataException("Invalid session");
+        _accessToken = accessToken;
+        return _session = session;
+    }
+
+    private async Task<HttpResponseMessage> Send(HttpRequestMessage request, CancellationToken ct)
+    {
+        var timer = Stopwatch.StartNew();
+        var response = await api.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        trace?.Invoke($"{request.Method} {request.RequestUri!.AbsolutePath} {(int)response.StatusCode} {timer.ElapsedMilliseconds}ms");
+        return response;
+    }
+
+    private async Task<HttpResponseMessage> Authorized(Func<HttpRequestMessage> create, CancellationToken ct)
+    {
+        if (_session == null || _oauthExpiry <= DateTimeOffset.UtcNow) throw new InvalidOperationException("Sign in again");
+        if (_session.ExpiresAt <= DateTimeOffset.UtcNow) await StartAsync(_accessToken!, ct);
+        for (int attempt = 0; ; attempt++)
         {
-            ["client_id"] = ClientId,
-            ["client_secret"] = ClientSecret,
-            ["grant_type"] = "password",
-            ["scope"] = "profile",
-            ["username"] = username,
-            ["password"] = password
-        });
-
-        for (int attempt = 1; attempt <= MaxRetries; attempt++)
-        {
-            try
-            {
-                var response = await _authClient.PostAsync(AuthUrl, formData);
-
-                if (!response.IsSuccessStatusCode)
-                {
-                    var errBody = await response.Content.ReadAsStringAsync();
-                    AnsiConsole.MarkupLine($"[red]Auth failed ({(int)response.StatusCode}): {Markup.Escape(errBody)}[/]");
-                    return false;
-                }
-
-                var content = await response.Content.ReadAsStringAsync();
-                var tokenResponse = JsonSerializer.Deserialize<TokenResponse>(content, _jsonOptions);
-
-                if (tokenResponse?.AccessToken == null)
-                {
-                    AnsiConsole.MarkupLine("[red]Auth failed: No access token in response[/]");
-                    return false;
-                }
-
-                _accessToken = tokenResponse.AccessToken;
-                _apiClient.DefaultRequestHeaders.Remove("X-EmuMovies-Token");
-                _apiClient.DefaultRequestHeaders.Add("X-EmuMovies-Token", _accessToken);
-
-                // Cache token
-                var config = new TokenCache
-                {
-                    AccessToken = _accessToken,
-                    ExpiresAt = DateTime.UtcNow.AddSeconds(tokenResponse.ExpiresIn ?? 3600)
-                };
-                await File.WriteAllTextAsync("config.json", JsonSerializer.Serialize(config, _jsonOptions));
-
-                return true;
-            }
-            catch (Exception ex)
-            {
-                if (attempt < MaxRetries)
-                {
-                    AnsiConsole.MarkupLine($"[yellow]Auth retry ({attempt}/{MaxRetries}): {Markup.Escape(ex.Message)}[/]");
-                    await Task.Delay(TimeSpan.FromSeconds(Math.Pow(2, attempt)));
-                }
-                else
-                {
-                    AnsiConsole.MarkupLine($"[red]Auth error: {Markup.Escape(ex.Message)}[/]");
-                    return false;
-                }
-            }
+            using var request = create();
+            request.Headers.Authorization = new("Session", _session!.SessionToken);
+            var response = await Send(request, ct);
+            if (attempt >= 2 || response.StatusCode is not (HttpStatusCode.BadGateway or HttpStatusCode.GatewayTimeout)) return response;
+            response.Dispose();
+            await Task.Delay(250 << attempt, ct);
         }
-
-        return false;
     }
 
-    public bool TryLoadCachedToken()
+    private static async Task<T> Read<T>(HttpResponseMessage response, CancellationToken ct) =>
+        await response.Content.ReadFromJsonAsync<T>(ct) ?? throw new InvalidDataException("Empty API response");
+
+    private async Task<List<T>> ListAsync<T>(string path, CancellationToken ct, string[]? inputs = null)
     {
-        try
+        using var response = await Authorized(() => inputs == null ? new(HttpMethod.Get, path) :
+            new(HttpMethod.Post, path) { Content = JsonContent.Create(inputs) }, ct);
+        response.EnsureSuccessStatusCode();
+        return await Read<List<T>>(response, ct);
+    }
+
+    public Task<List<SystemInfo>> Systems(CancellationToken ct) => ListAsync<SystemInfo>("api/systems", ct);
+    public Task<List<MediaTypeInfo>> Types(CancellationToken ct) => ListAsync<MediaTypeInfo>("api/media/types", ct);
+    public Task<List<Game>> Games(Guid id, CancellationToken ct) => ListAsync<Game>($"api/systems/{id}/games", ct);
+    public Task<List<ListedFile>> Files(Guid id, string type, CancellationToken ct) =>
+        ListAsync<ListedFile>($"api/media/systems/{id}/files?type={Uri.EscapeDataString(type)}", ct);
+    public Task<List<GameMatch>> Match(Guid id, string[] names, CancellationToken ct) =>
+        ListAsync<GameMatch>($"api/systems/{id}/games/match", ct, names);
+    public Task<List<Entry>> Plan(Guid id, string type, string[] names, CancellationToken ct) =>
+        ListAsync<Entry>($"api/media/systems/{id}/download-list?type={Uri.EscapeDataString(type)}", ct, names);
+
+    public async Task Download(Guid id, Entry row, string destination, CancellationToken ct)
+    {
+        var url = row.DownloadUrl;
+        if (row.Size is not > 0 || url == null || !url.StartsWith($"/api/media/systems/{id}/download?", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Untrusted link");
+        var partial = destination + ".part";
+        var offset = File.Exists(partial) ? new FileInfo(partial).Length : 0;
+        if (offset >= row.Size) offset = 0;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromMinutes(15));
+        using var response = await Authorized(() =>
         {
-            if (!File.Exists("config.json")) return false;
-            var json = File.ReadAllText("config.json");
-            var cache = JsonSerializer.Deserialize<TokenCache>(json, _jsonOptions);
-            if (cache?.AccessToken == null || cache.ExpiresAt <= DateTime.UtcNow.AddMinutes(5))
-                return false;
-
-            _accessToken = cache.AccessToken;
-            _apiClient.DefaultRequestHeaders.Remove("X-EmuMovies-Token");
-            _apiClient.DefaultRequestHeaders.Add("X-EmuMovies-Token", _accessToken);
-            return true;
-        }
-        catch { return false; }
-    }
-
-    public async Task<List<SystemInfo>> GetSystemsAsync()
-    {
-        var result = await ExecuteWithRetryAsync<List<SystemInfoInternal>>("api/Systems");
-        if (result == null) return new List<SystemInfo>();
-
-        return result
-            .Select(s => new SystemInfo(s.Id, s.Name ?? "Unknown", s.Description, s.Manufacturer, s.Category))
-            .OrderBy(s => s.Name)
-            .ToList();
-    }
-
-    public async Task<List<MediaTypeInfo>> GetMediaTypesAsync()
-    {
-        var result = await ExecuteWithRetryAsync<List<MediaTypeInternal>>("api/Media/types");
-        if (result == null) return new List<MediaTypeInfo>();
-
-        return result
-            .Select(t => new MediaTypeInfo(t.Name ?? "Unknown", t.Description))
-            .OrderBy(t => t.Name)
-            .ToList();
-    }
-
-    public async Task<List<MediaFile>> GetMediaFilesAsync(Guid systemId, string mediaTypeName)
-    {
-        var result = await ExecuteWithRetryAsync<List<MediaFileInternal>>(
-            $"api/Media/systems/{systemId}/files?type={Uri.EscapeDataString(mediaTypeName)}");
-        if (result == null) return new List<MediaFile>();
-
-        return result
-            .Select(f => new MediaFile(f.Filename ?? f.Name ?? "unknown", f.Url, f.Size))
-            .ToList();
-    }
-
-    public async Task<(bool success, int statusCode)> DownloadFileAsync(
-        Guid systemId, string mediaTypeName, string filename, string outputPath)
-    {
-        if (_accessToken == null)
-            return (false, 401);
-
-        for (int attempt = 1; attempt <= MaxRetries; attempt++)
+            var req = new HttpRequestMessage(HttpMethod.Get, url);
+            if (offset > 0) req.Headers.Range = new RangeHeaderValue(offset, null);
+            return req;
+        }, timeout.Token);
+        response.EnsureSuccessStatusCode();
+        var append = response.StatusCode == HttpStatusCode.PartialContent;
+        var range = response.Content.Headers.ContentRange;
+        if (append && (range?.From != offset || range.Length != row.Size || range.To != row.Size - 1))
+            throw new InvalidDataException("Unexpected byte range");
+        if (!append && response.StatusCode != HttpStatusCode.OK) throw new InvalidDataException("Expected file");
+        var expected = row.Size.Value - (append ? offset : 0);
+        if (response.Content.Headers.ContentLength is long length && length != expected) throw new InvalidDataException("Size mismatch");
+        await using (var output = new FileStream(partial, append ? FileMode.Append : FileMode.Create, FileAccess.Write, FileShare.None, 81920, true))
         {
-            try
-            {
-                var url = $"api/Media/systems/{systemId}/download?type={Uri.EscapeDataString(mediaTypeName)}&filename={Uri.EscapeDataString(filename)}";
-                var response = await _apiClient.GetAsync(url);
-
-                if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
-                    return (false, 404);
-
-                if (response.StatusCode == System.Net.HttpStatusCode.Forbidden)
-                    return (false, 403);
-
-                if (response.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
-                {
-                    var retryAfter = response.Headers.RetryAfter?.Delta ?? TimeSpan.FromSeconds(30);
-                    AnsiConsole.MarkupLine($"[yellow]Rate limited. Waiting {retryAfter.TotalSeconds}s...[/]");
-                    await Task.Delay(retryAfter);
-                    continue;
-                }
-
-                if (!response.IsSuccessStatusCode)
-                    return (false, (int)response.StatusCode);
-
-                Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
-                using var stream = await response.Content.ReadAsStreamAsync();
-                using var file = File.Create(outputPath);
-                await stream.CopyToAsync(file);
-                return (true, 200);
-            }
-            catch (Exception ex)
-            {
-                if (attempt < MaxRetries)
-                    await Task.Delay(TimeSpan.FromSeconds(Math.Pow(2, attempt)));
-                else
-                    AnsiConsole.MarkupLine($"[red]Download error: {Markup.Escape(ex.Message)}[/]");
-            }
+            await response.Content.CopyToAsync(output, timeout.Token);
+            if (output.Length != row.Size) throw new InvalidDataException("Incomplete file");
         }
-
-        return (false, 0);
+        File.Move(partial, destination, overwrite: true);
     }
-
-    private async Task<T?> ExecuteWithRetryAsync<T>(string endpoint) where T : class
-    {
-        Exception? lastException = null;
-
-        for (int attempt = 1; attempt <= MaxRetries; attempt++)
-        {
-            try
-            {
-                var response = await _apiClient.GetAsync(endpoint);
-
-                if (response.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
-                {
-                    var wait = response.Headers.RetryAfter?.Delta ?? TimeSpan.FromSeconds(30);
-                    await Task.Delay(wait);
-                    continue;
-                }
-
-                response.EnsureSuccessStatusCode();
-                var content = await response.Content.ReadAsStringAsync();
-                return JsonSerializer.Deserialize<T>(content, _jsonOptions);
-            }
-            catch (Exception ex)
-            {
-                lastException = ex;
-                if (attempt < MaxRetries)
-                    await Task.Delay(TimeSpan.FromSeconds(Math.Pow(2, attempt)));
-            }
-        }
-
-        AnsiConsole.MarkupLine($"[red]API error: {lastException?.Message ?? "Unknown"}[/]");
-        return null;
-    }
-
-    public void Dispose()
-    {
-        _authClient.Dispose();
-        _apiClient.Dispose();
-    }
-
-    // Internal models
-    private record TokenResponse(
-        [property: JsonPropertyName("access_token")] string? AccessToken,
-        [property: JsonPropertyName("expires_in")] int? ExpiresIn,
-        [property: JsonPropertyName("token_type")] string? TokenType
-    );
-
-    private class TokenCache
-    {
-        public string? AccessToken { get; set; }
-        public DateTime ExpiresAt { get; set; }
-    }
-
-    private record SystemInfoInternal(
-        Guid Id,
-        string? Name,
-        string? Description,
-        string? Manufacturer,
-        string? Category
-    );
-
-    private record MediaTypeInternal(string? Name, string? Description);
-
-    private record MediaFileInternal(string? Filename, string? Name, string? Url, long? Size);
 }

@@ -1,211 +1,89 @@
+using System.Net;
 using EmuMoviesTester.Models;
 using EmuMoviesTester.Services;
-using Moq;
 using Xunit;
+using static EmuMoviesTester.Tests.EmuMoviesApiClientTests;
 
 namespace EmuMoviesTester.Tests;
 
 public class MediaDownloaderTests : IDisposable
 {
-    private readonly string _tempDir;
-    private readonly Mock<IEmuMoviesApiClient> _mockClient;
-    private readonly MediaDownloader _downloader;
-    private readonly SystemInfo _system;
-    private readonly List<MediaTypeInfo> _mediaTypes;
+    private readonly DirectoryInfo _root = Directory.CreateTempSubdirectory("media-tester-");
+    private readonly SystemInfo _system = new(Guid.NewGuid(), "Fixture");
+    private string Output => Path.Combine(_root.FullName, "Art", "Fixture", "game.png");
+    private Entry Row => new("game.zip", "Game (USA).png", 4, 95, "fuzzy", $"/api/media/systems/{_system.Id}/download?exact=true");
+    public void Dispose() => _root.Delete(true);
 
-    public MediaDownloaderTests()
+    private async Task<MediaDownloader> Start(HttpClient api)
     {
-        _tempDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
-        Directory.CreateDirectory(_tempDir);
-        Directory.SetCurrentDirectory(_tempDir);
+        var client = new EmuMoviesApiClient(api);
+        await client.StartAsync("fixture", default);
+        return new(client);
+    }
 
-        _mockClient = new Mock<IEmuMoviesApiClient>();
-        _downloader = new MediaDownloader(_mockClient.Object);
-
-        _system = new SystemInfo(Guid.NewGuid(), "Nintendo NES");
-        _mediaTypes = new List<MediaTypeInfo>
+    [Fact]
+    public async Task PreviewAndSyncHandleMissingRestrictedAndExistingFiles()
+    {
+        int downloads = 0;
+        using var api = Api(req =>
         {
-            new MediaTypeInfo("Logos - Game"),
-            new MediaTypeInfo("Snapshots - Game")
-        };
-    }
-
-    public void Dispose()
-    {
-        try { Directory.Delete(_tempDir, true); } catch { }
-    }
-
-    [Fact]
-    public async Task ExistingFiles_AreSkipped()
-    {
-        // Pre-create the output file
-        var outputDir = Path.Combine(_tempDir, "media", "Logos - Game", "Nintendo NES");
-        Directory.CreateDirectory(outputDir);
-        var existingFile = Path.Combine(outputDir, "game.zip");
-        await File.WriteAllTextAsync(existingFile, "existing");
-
-        _mockClient.Setup(c => c.GetMediaFilesAsync(It.IsAny<Guid>(), It.IsAny<string>()))
-            .ReturnsAsync(new List<MediaFile>());
-
-        var stats = await _downloader.DownloadMediaAsync(
-            _system,
-            new List<MediaTypeInfo> { new("Logos - Game") },
-            new List<string> { "game.zip" },
-            _ => { });
-
-        Assert.Equal(1, stats.Skipped);
-        Assert.Equal(0, stats.Downloaded);
-    }
-
-    [Fact]
-    public async Task SuccessfulDownload_IncrementsDownloaded()
-    {
-        _mockClient.Setup(c => c.GetMediaFilesAsync(It.IsAny<Guid>(), It.IsAny<string>()))
-            .ReturnsAsync(new List<MediaFile> { new("game.zip", null, null) });
-
-        _mockClient.Setup(c => c.DownloadFileAsync(
-                It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>()))
-            .ReturnsAsync((true, 200));
-
-        var stats = await _downloader.DownloadMediaAsync(
-            _system,
-            new List<MediaTypeInfo> { new("Logos - Game") },
-            new List<string> { "game.zip" },
-            _ => { });
-
+            if (req.RequestUri!.AbsolutePath == "/api/auth/session") return Session();
+            if (req.RequestUri.Query.Contains("Video")) return new(HttpStatusCode.Forbidden);
+            if (req.Method == HttpMethod.Post) return Json(new[] { Row, new Entry("other.zip", null, null, 0, "none", null) });
+            downloads++;
+            return new() { Content = new ByteArrayContent([1,2,3,4]) };
+        });
+        var sut = await Start(api);
+        var plan = await sut.Preview(_system, ["Art", "Video"], ["game.zip", "other.zip"], _root.FullName, default);
+        Assert.Equal(new[] { "ready", "none", "restricted", "restricted" }, plan.Select(p => p.Status));
+        Assert.False(File.Exists(Output));
+        var stats = await sut.Sync(_system.Id, plan, _ => {}, default);
         Assert.Equal(1, stats.Downloaded);
-        Assert.Equal(0, stats.Failed);
+        Assert.Equal(3, stats.NotAvailable);
+        Assert.Equal(new byte[] { 1,2,3,4 }, await File.ReadAllBytesAsync(Output));
+        plan = await sut.Preview(_system, ["Art"], ["game.zip", "other.zip"], _root.FullName, default);
+        Assert.Equal(1, (await sut.Sync(_system.Id, plan, _ => {}, default)).Skipped);
+        Assert.Equal(1, downloads);
+    }
+
+    [Theory]
+    [InlineData(200, 1)]
+    [InlineData(206, 1)]
+    [InlineData(404, 0)]
+    [InlineData(403, 0)]
+    [InlineData(500, 1)]
+    public async Task IncompleteOrDeniedResponseNeverReplacesDestination(int code, int failures)
+    {
+        using var api = Api(req => req.Method == HttpMethod.Post ? Session() : new((HttpStatusCode)code) { Content = new ByteArrayContent([1]) });
+        var sut = await Start(api);
+        Directory.CreateDirectory(Path.GetDirectoryName(Output)!);
+        await File.WriteAllBytesAsync(Output, [7]);
+        var stats = await sut.Sync(_system.Id, [new("Art", Row, Output, "ready")], _ => {}, default);
+        Assert.Equal(failures, stats.Failed);
+        Assert.Equal(1 - failures, stats.NotAvailable);
+        Assert.Equal(new byte[] {7}, await File.ReadAllBytesAsync(Output));
     }
 
     [Fact]
-    public async Task Response404_IncrementsNotAvailable()
+    public async Task RejectsMisalignedBatchAndUnsafePaths()
     {
-        _mockClient.Setup(c => c.GetMediaFilesAsync(It.IsAny<Guid>(), It.IsAny<string>()))
-            .ReturnsAsync(new List<MediaFile> { new("game.zip", null, null) });
-
-        _mockClient.Setup(c => c.DownloadFileAsync(
-                It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>()))
-            .ReturnsAsync((false, 404));
-
-        var stats = await _downloader.DownloadMediaAsync(
-            _system,
-            new List<MediaTypeInfo> { new("Logos - Game") },
-            new List<string> { "game.zip" },
-            _ => { });
-
-        Assert.Equal(1, stats.NotAvailable);
-        Assert.Equal(0, stats.Failed);
+        var row = Row with { Input = "other.zip" };
+        using var api = Api(req => req.RequestUri!.AbsolutePath == "/api/auth/session" ? Session() : Json(new[] { row }));
+        var sut = await Start(api);
+        await Assert.ThrowsAsync<InvalidDataException>(() => sut.Preview(_system, ["Art"], ["game.zip"], _root.FullName, default));
+        row = Row with { Filename = "../other.png" };
+        await Assert.ThrowsAsync<InvalidDataException>(() => sut.Preview(_system, ["Art"], ["game.zip"], _root.FullName, default));
     }
 
     [Fact]
-    public async Task Response403_IncrementsNotAvailable()
+    public async Task CancellationAndForeignLinksNeverSendSessionToAnExternalHost()
     {
-        _mockClient.Setup(c => c.GetMediaFilesAsync(It.IsAny<Guid>(), It.IsAny<string>()))
-            .ReturnsAsync(new List<MediaFile> { new("game.zip", null, null) });
-
-        _mockClient.Setup(c => c.DownloadFileAsync(
-                It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>()))
-            .ReturnsAsync((false, 403));
-
-        var stats = await _downloader.DownloadMediaAsync(
-            _system,
-            new List<MediaTypeInfo> { new("Logos - Game") },
-            new List<string> { "game.zip" },
-            _ => { });
-
-        Assert.Equal(1, stats.NotAvailable);
-    }
-
-    [Fact]
-    public async Task FailedDownload_IncrementsFailed()
-    {
-        _mockClient.Setup(c => c.GetMediaFilesAsync(It.IsAny<Guid>(), It.IsAny<string>()))
-            .ReturnsAsync(new List<MediaFile> { new("game.zip", null, null) });
-
-        _mockClient.Setup(c => c.DownloadFileAsync(
-                It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>()))
-            .ReturnsAsync((false, 500));
-
-        var stats = await _downloader.DownloadMediaAsync(
-            _system,
-            new List<MediaTypeInfo> { new("Logos - Game") },
-            new List<string> { "game.zip" },
-            _ => { });
-
-        Assert.Equal(1, stats.Failed);
-    }
-
-    [Fact]
-    public async Task AllMediaTypes_AreIterated()
-    {
-        _mockClient.Setup(c => c.GetMediaFilesAsync(It.IsAny<Guid>(), It.IsAny<string>()))
-            .ReturnsAsync(new List<MediaFile>());
-
-        // empty available set + available count = 0 => goes to download
-        _mockClient.Setup(c => c.DownloadFileAsync(
-                It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>()))
-            .ReturnsAsync((true, 200));
-
-        var stats = await _downloader.DownloadMediaAsync(
-            _system,
-            _mediaTypes,
-            new List<string> { "game.zip" },
-            _ => { });
-
-        // Called once per media type
-        _mockClient.Verify(c => c.GetMediaFilesAsync(It.IsAny<Guid>(), It.IsAny<string>()),
-            Times.Exactly(_mediaTypes.Count));
-    }
-
-    [Fact]
-    public async Task CancellationToken_StopsProcessing()
-    {
-        using var cts = new CancellationTokenSource();
-        cts.Cancel();
-
-        _mockClient.Setup(c => c.GetMediaFilesAsync(It.IsAny<Guid>(), It.IsAny<string>()))
-            .ReturnsAsync(new List<MediaFile>());
-
-        var stats = await _downloader.DownloadMediaAsync(
-            _system,
-            _mediaTypes,
-            new List<string> { "game1.zip", "game2.zip", "game3.zip" },
-            _ => { },
-            cts.Token);
-
-        // No media types iterated because token was already cancelled
-        _mockClient.Verify(c => c.GetMediaFilesAsync(It.IsAny<Guid>(), It.IsAny<string>()), Times.Never);
-    }
-
-    [Fact]
-    public async Task FileNotInAvailableSet_IncrementsNotAvailable()
-    {
-        // Available set has a different file
-        _mockClient.Setup(c => c.GetMediaFilesAsync(It.IsAny<Guid>(), It.IsAny<string>()))
-            .ReturnsAsync(new List<MediaFile> { new("other.zip", null, null) });
-
-        var stats = await _downloader.DownloadMediaAsync(
-            _system,
-            new List<MediaTypeInfo> { new("Logos - Game") },
-            new List<string> { "game.zip" },
-            _ => { });
-
-        // game.zip is not in the available set (which has 1 item), so NotAvailable
-        Assert.Equal(1, stats.NotAvailable);
-        _mockClient.Verify(c => c.DownloadFileAsync(
-            It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>()), Times.Never);
-    }
-
-    [Fact]
-    public async Task TotalGames_SetCorrectly()
-    {
-        _mockClient.Setup(c => c.GetMediaFilesAsync(It.IsAny<Guid>(), It.IsAny<string>()))
-            .ReturnsAsync(new List<MediaFile>());
-
-        var games = new List<string> { "a.zip", "b.zip", "c.zip" };
-        var stats = await _downloader.DownloadMediaAsync(
-            _system, new List<MediaTypeInfo>(), games, _ => { });
-
-        Assert.Equal(3, stats.TotalGames);
+        int requests = 0;
+        using var api = Api(_ => { requests++; return Session(); });
+        var sut = await Start(api);
+        var plan = new List<PlannedFile> { new("Art", Row with { DownloadUrl = "https://other.invalid/" }, Output, "ready") };
+        await Assert.ThrowsAsync<OperationCanceledException>(() => sut.Sync(_system.Id, plan, _ => {}, new(true)));
+        Assert.Equal(1, (await sut.Sync(_system.Id, plan, _ => {}, default)).Failed);
+        Assert.Equal(1, requests);
     }
 }

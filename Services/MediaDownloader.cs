@@ -1,102 +1,78 @@
+using System.Net;
 using EmuMoviesTester.Models;
-using Spectre.Console;
 
 namespace EmuMoviesTester.Services;
 
-public class MediaDownloader
-{
-    private readonly IEmuMoviesApiClient _client;
+public sealed record PlannedFile(string Type, Entry Row, string? Destination, string Status);
 
-    public MediaDownloader(IEmuMoviesApiClient client)
+public sealed class MediaDownloader(EmuMoviesApiClient client)
+{
+    private static string Leaf(string value)
     {
-        _client = client;
+        if (string.IsNullOrWhiteSpace(value) || value.EndsWith('.') || value.EndsWith(' ') || value.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            throw new InvalidDataException("Invalid path component");
+        return value;
     }
 
-    public async Task<DownloadStats> DownloadMediaAsync(
-        SystemInfo system,
-        List<MediaTypeInfo> mediaTypes,
-        List<string> gameFiles,
-        Action<DownloadStats> onProgress,
-        CancellationToken cancellationToken = default)
+    public async Task<List<PlannedFile>> Preview(SystemInfo system, IEnumerable<string> types, string[] inputs, string root, CancellationToken ct)
     {
-        var stats = new DownloadStats { TotalGames = gameFiles.Count };
-
-        foreach (var mediaType in mediaTypes)
+        var result = new List<PlannedFile>();
+        var destinations = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var type in types.Distinct(StringComparer.OrdinalIgnoreCase))
+        foreach (var batch in inputs.Chunk(10000))
         {
-            if (cancellationToken.IsCancellationRequested) break;
-
-            stats.CurrentType = mediaType.Name;
-
-            // Get available files for this system+type
-            List<MediaFile> availableFiles;
-            try
+            ct.ThrowIfCancellationRequested();
+            List<Entry> rows;
+            try { rows = await client.Plan(system.Id, type, batch, ct); }
+            catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.Forbidden)
             {
-                availableFiles = await _client.GetMediaFilesAsync(system.Id, mediaType.Name);
+                rows = batch.Select(input => new Entry(input, null, null, 0, "restricted", null)).ToList();
             }
-            catch
+            if (!batch.SequenceEqual(rows.Select(row => row.Input))) throw new InvalidDataException("Misaligned download list");
+            foreach (var row in rows)
             {
-                availableFiles = new List<MediaFile>();
-            }
-
-            // Build lookup: clean name -> actual server filename (preserves real extension)
-            var availableLookup = availableFiles
-                .GroupBy(f => Path.GetFileNameWithoutExtension(f.Filename).ToLowerInvariant())
-                .ToDictionary(g => g.Key, g => g.First().Filename);
-
-            foreach (var gameFile in gameFiles)
-            {
-                if (cancellationToken.IsCancellationRequested) break;
-
-                var filename = Path.GetFileName(gameFile);
-                var gameNameWithoutExt = Path.GetFileNameWithoutExtension(filename).ToLowerInvariant();
-                stats.CurrentFile = filename;
-
-                // Look up the actual server filename to get the correct extension
-                string? serverFilename = null;
-                if (availableLookup.TryGetValue(gameNameWithoutExt, out var matched))
-                    serverFilename = matched;
-
-                // Use server extension for output path (e.g. .jpg not .zip)
-                var outputFilename = serverFilename ?? filename;
-                var outputPath = Path.Combine("media", mediaType.Name, system.Name, outputFilename);
-
-                // Skip if exists
-                if (File.Exists(outputPath))
+                if (row.DownloadUrl == null)
                 {
-                    stats.Skipped++;
-                    onProgress(stats);
+                    result.Add(new(type, row, null, row.MatchType));
                     continue;
                 }
-
-                // Check if available
-                if (serverFilename == null && availableLookup.Count > 0)
-                {
-                    stats.NotAvailable++;
-                    onProgress(stats);
-                    continue;
-                }
-
-                // Download
-                var (success, statusCode) = await _client.DownloadFileAsync(
-                    system.Id, mediaType.Name, filename, outputPath);
-
-                if (success)
-                    stats.Downloaded++;
-                else if (statusCode == 404)
-                    stats.NotAvailable++;
-                else if (statusCode == 403)
-                {
-                    stats.NotAvailable++;
-                    AnsiConsole.MarkupLine($"[yellow]403 Forbidden for {Markup.Escape(filename)} - skipping[/]");
-                }
-                else
-                    stats.Failed++;
-
-                onProgress(stats);
-                await Task.Delay(50, cancellationToken); // small throttle
+                if (row.Size is not > 0 || row.Filename == null) throw new InvalidDataException("Incomplete match");
+                var output = Leaf(Path.GetFileNameWithoutExtension(Leaf(row.Input))) + Path.GetExtension(Leaf(row.Filename));
+                var path = Path.Combine(root, Leaf(type), Leaf(system.Name), Leaf(output));
+                var status = !destinations.Add(path) ? "collision" : File.Exists(path) && new FileInfo(path).Length == row.Size ? "existing" : "ready";
+                result.Add(new(type, row, path, status));
             }
         }
+        return result;
+    }
 
+    public async Task<DownloadStats> Sync(Guid id, List<PlannedFile> plan, Action<string> report, CancellationToken ct)
+    {
+        var stats = new DownloadStats { TotalGames = plan.Select(item => item.Row.Input).Distinct().Count() };
+        foreach (var item in plan)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (item.Status == "existing") { stats.Skipped++; continue; }
+            if (item.Status != "ready") { stats.NotAvailable++; continue; }
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(item.Destination!)!);
+                await client.Download(id, item.Row, item.Destination!, ct);
+                stats.Downloaded++;
+                report($"Saved {item.Destination}");
+            }
+            catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Forbidden)
+            {
+                stats.NotAvailable++;
+                report($"Unavailable: {item.Row.Input} ({ex.StatusCode})");
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException ||
+                ex is HttpRequestException { StatusCode: not (HttpStatusCode.Unauthorized or HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable) })
+            {
+                stats.Failed++;
+                report($"Failed: {item.Row.Input} ({ex.GetType().Name})");
+            }
+        }
         return stats;
     }
 }
